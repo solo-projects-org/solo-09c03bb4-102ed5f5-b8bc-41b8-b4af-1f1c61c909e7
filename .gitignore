@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.db
+# 旧库样例的全套读数答案侧车保留入库，库本体由 tools/generate_legacy_network.py 生成
+!data/*.full.json

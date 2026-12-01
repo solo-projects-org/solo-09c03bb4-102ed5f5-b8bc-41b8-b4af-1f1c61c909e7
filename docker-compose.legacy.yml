@@ -1,0 +1,18 @@
+# 城区旧库（800 内部节点 / 1201 管段 / 8 个对外边界）复现用 Compose。
+# 自包含文件，不与 docker-compose.yml 的命名卷叠加：
+#
+#   python3 tools/generate_legacy_network.py --out data/legacy_800.db
+#   docker compose -f docker-compose.legacy.yml up --build
+#
+# 把宿主机 data/ 目录挂到容器 /data，应用直接打开旧库；
+# 库内已含 nodes/meters，播种逻辑幂等跳过，旧档原样保留。
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/legacy_800.db
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

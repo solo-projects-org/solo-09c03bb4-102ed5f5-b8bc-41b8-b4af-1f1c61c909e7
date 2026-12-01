@@ -8,7 +8,8 @@
 - 管网是有向图：节点为管网交汇点，管段（边）与**水表一一对应**，登记了流向（`from_node → to_node`）。
 - 节点分对外边界（`source`/`sink`）与内部节点；**每个内部节点必须满足 流入量 = 流出量**。
 - 部分水表标记为审计必留（`audit_keep`），其原值任何归档都不得丢弃。
-- 固定管网存于 SQLite（`nodes`/`meters` 表，启动时从 `app/network.py` 幂等播种）。
+- 固定管网存于 SQLite（`nodes`/`meters` 表，启动时从 `app/network.py` 幂等播种；
+  挂载含管网的旧库时播种自动跳过，以库内数据为准）。
 
 内置示例管网：边界 `SRC_A/SRC_B`（进水）、`DST_C/DST_D`（出水），内部节点 `J1..J4`，
 水表 `M01..M11`；`M08/M09` 为审计必留，`M11` 为边界直达管段（不进任何平衡方程，必然始终留存）。
@@ -17,30 +18,72 @@
 
 内部节点的平衡方程构成 0/±1 关联矩阵 `A`（行=内部节点，列=水表）。
 仅凭留存读数 + 平衡等式唯一复原整表 ⟺ 被丢弃列组成的子矩阵**列满秩**。
-因此丢弃集取"非必留表"列中的**极大线性无关组**（`app/linalg.py` 用 `fractions.Fraction`
-做精确高斯消元，不用浮点）：
+
+关联矩阵的列相关性有精确的图论刻画：把所有对外边界收缩成一个超点后，
+一组列线性无关 当且仅当 对应管段构成**森林（无环）**。因此极大线性无关列组
+等价于图拟阵的一组基，可以按固定候选顺序用**并查集贪心（Kruskal 式）**选出：
 
 - 丢弃列数 = 秩 ⇒ 留存条数 = |E| − rank，**已是最少**；
 - 审计必留表不参与候选 ⇒ **全部留存**；
 - 两端都是边界的管段是全零列，自动留在留存集；
-- 复原即解一个列满秩的线性方程组，解唯一且精确到整数立方米。
+- 与旧版 `fractions.Fraction` 高斯贪心在同一候选顺序下结果**逐表号相同**
+  （拟阵贪心对任意独立性预言机给出唯一的按序极大无关组），
+  `tests/test_linalg_equivalence.py` 用旧预言机对随机管网交叉验证。
+
+被丢弃边既为森林，整表复原就退化为**整数叶消元**：启动时把森林整理成带根树并
+预算"叶→根"消元顺序；请求时每个内部节点只做一次整数加减即可解出父边流量，
+解天然是精确整数立方米，全程无稠密矩阵、无 Fraction。
 
 本例：11 只表、4 个内部节点（秩 4）⇒ 每档只存 **7 条**，丢弃 `M01/M02/M04/M06`。
 
-## 运行
+## 城区旧库复现与性能修复（800 内部节点 / 1201 管段 / 8 边界）
+
+旧版实现把上述两步都交给 `fractions.Fraction` 高斯消元：启动选基是
+O(n·m) 个 Fraction 的稠密消元，每次回读/勘误还重做一遍 800×800 Gauss-Jordan，
+在旧库上冷启动近 30 秒、单次回读和勘误 5 秒左右。
+
+### 生成旧库样例（仅标准库）
 
 ```bash
-docker compose up --build        # http://localhost:8000
+python3 tools/generate_legacy_network.py --out data/legacy_800.db
+# 可选：用旧版 Fraction 预言机交叉核对留存集合（较慢，约半分钟）
+python3 tools/generate_legacy_network.py --out data/legacy_800.db --verify-legacy
 ```
 
-本地（无 Docker）：
+产物：
+
+- `data/legacy_800.db`：808 节点（800 内部 + 8 边界）、1201 管段（含平行边与
+  边界直达边）、25 只审计必留表，内部关联矩阵秩 800；内含 3 个按旧版策略
+  （dropped=800、kept=401）落库的配平日档；
+- `data/legacy_800.full.json`：每个预存档的全套原始读数"答案"与留存/丢弃表号，
+  供回读核对（应用本身拿不到这份文件）。
+
+### Docker Compose 启动
 
 ```bash
-pip install -r requirements.txt
-uvicorn app.main:app --port 8000 # DB_PATH 环境变量可改库文件路径，默认 ./water.db
+docker compose -f docker-compose.legacy.yml up --build      # http://localhost:8000
+bash examples/requests_large.sh                             # 大管网可试跑请求序列
 ```
 
-可试跑的请求序列见 `examples/requests.sh`（`bash examples/requests.sh`）。
+宿主机 `data/` 挂入容器 `/data`，应用直接打开旧库；旧档原样保留、档号不变。
+普通示例管网仍用 `docker compose up --build` + `bash examples/requests.sh`。
+
+### 实测应用耗时（旧库，TestClient 同调用路径；HTTP 实测同量级）
+
+| 指标 | 旧版 Fraction 实现 | 现版图算法实现 | 预算 |
+|---|---|---|---|
+| 冷启动到可接请求 | 29.56 s | **0.03–0.05 s** | < 2 s |
+| 首次整表回读 | 4.52 s | **0.012–0.016 s** | < 2 s |
+| 一次配平勘误 | 5.20 s | **0.012–0.021 s** | < 2 s |
+| 失衡勘误整批退回 | 4.37 s | **0.005–0.007 s** | — |
+
+复现命令：`PYTHONPATH=. python tools/benchmark.py --db data/legacy_800.db --key data/legacy_800.full.json`
+
+### 内存线性度
+
+管网准备与请求处理只保留并查集、森林父子关系、叶消元顺序、每节点关联边表等
+O(n+m) 结构，无任何 O(n·m) 稠密矩阵。实测预计算上下文：400 节点/601 管段
+约 426 KB，800 节点/1201 管段约 850 KB，规模翻倍时内存比 **1.997**（线性理想值 2.0）。
 
 ## API
 
@@ -50,7 +93,7 @@ uvicorn app.main:app --port 8000 # DB_PATH 环境变量可改库文件路径，�
 | POST | `/archives` | 提交一天的完整抄表数（整立方米）。全部水表各一条、各内部节点配平才入档（201）；否则 400 并列出失衡节点，什么都不写 |
 | GET | `/archives` | 全部档号一览（含勘误谱系 `parent_id`） |
 | GET | `/archives/{id}` | 按档号取回库中实际留存的内容（最少条数的原始读数） |
-| GET | `/archives/{id}/full` | 按档号取回全套原始读数：留存直取 + 等式复原，并标注每条来源 |
+| GET | `/archives/{id}/full` | 按档号取回全套原始读数：留存直取（`stored`）+ 等式复原（`reconstructed`），逐表整数还原并标注每条来源 |
 | POST | `/archives/{id}/corrections` | 勘误：只列要改的读数，未列出的沿用原值。改后失衡则整批退回（400，不发档号）；配平才另发档号（201，`parent_id` 指向原档），原档照常可查 |
 
 示例：
@@ -71,12 +114,20 @@ curl -X POST localhost:8000/archives/1/corrections -H 'Content-Type: application
 
 ```bash
 pip install -r requirements-dev.txt
-python3 -m pytest tests/ -q     # 12 个用例
+python3 -m pytest tests/ -q     # 22 个用例
 ```
+
+- `test_api.py`：原 12 个端到端用例（小管网行为完全不变）；
+- `test_linalg_equivalence.py`：DSU 选基 vs 旧版 Fraction 预言机的逐元素等价、
+  整数叶消元 vs Fraction Gauss-Jordan 的复原等价（4 组随机管网 × 3 组配平读数）；
+- `test_large_network.py`：800/1201 旧库端到端——留存表号与旧策略一致、
+  旧档逐表整数回读与来源标注、失衡整批退回/配平另发档号、2 秒延迟预算、内存线性度。
 
 ## 设计说明与取舍
 
-- 读数一律严格非负整数（整立方米）：浮点、字符串、负数一律 422。
+- 读数一律严格非负整数（整立方米）：浮点、字符串、负数一律 422；复原路径再防御性
+  校验整数性与非负性，残差不为 0 时返回 500 而不是写出错误数据。
 - 入档与勘误都先校验平衡再落库，写库在一个事务内，失败零残留；写操作加进程内锁防并发竞态。
 - 勘误档沿用原档日期，可链式再勘误；原档永不可变。
 - 同一天允许存在多个原始档（以档号区分），未做日期唯一约束。
+- 并查集与叶消元只依赖标准库，requirements 不新增任何依赖。

@@ -23,9 +23,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         db.seed_network(conn, network.NODES, network.METERS)
         nodes, meters = service.load_network(conn)
         conn.close()
-        internal = service.internal_nodes(nodes)
-        kept, dropped = service.compute_retention_policy(meters, internal)
-        app.state.net = service.NetworkContext(nodes, meters, internal, kept, dropped)
+        # 留存策略与复原加速结构一次性预计算（整数图算法，O(n+m) 内存）
+        app.state.net = service.build_context(nodes, meters)
         yield
 
     app = FastAPI(title="水务抄表归档服务", version="1.0.0", lifespan=lifespan)
@@ -132,8 +131,8 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
     ):
         """按档号取回全套原始读数：留存部分直取，其余由平衡等式唯一复原。"""
         _meta, kept = service.get_archive(conn, archive_id)
-        full = service.reconstruct_full(net.meters, net.internal, net.dropped, kept)
-        problems = service.check_balance(net.meters, net.internal, full)
+        full = service.reconstruct_full_ctx(net, kept)
+        problems = service.check_balance_fast(net, full)
         return {
             "archive_id": archive_id,
             "full_readings": {mid: full[mid] for mid in sorted(full)},
@@ -158,7 +157,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         if unknown:
             raise service.DomainError({"error": "unknown meter ids", "unknown": unknown})
         # 未列出的读数沿用原值：先复原该档整表，再覆盖要改的
-        full = service.reconstruct_full(net.meters, net.internal, net.dropped, kept)
+        full = service.reconstruct_full_ctx(net, kept)
         full.update(payload.readings)
         # 改后失衡则整批退回（create_archive 先校验后落库，失败什么都不写）；
         # 配平才另发档号，原档照常可查。
